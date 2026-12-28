@@ -1,0 +1,667 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index f3db938..e79e6f8 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1741,6 +1741,7 @@ void Rasterizer::JoinBindHelper(void* context) {
+ }
+ 
+ bool Rasterizer::BindResources(const Pipeline* pipeline) {
++    ApplyComputeStencilClear(pipeline);
+     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
+         IsComputeImageClear(pipeline)) {
+         return false;
+@@ -2247,6 +2248,59 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
+     return true;
+ }
+ 
++// gow3: a compute fill of a depth buffer's stencil plane (Tony Hawk's Pro Skater 5 empties the
++// stencil this way before each shadow). The plane is part of the depth image here, which a write
++// to guest memory does not reach: the stencil kept the volumes of every earlier shadow, and a
++// shadow was drawn wherever one of them had been. The dispatch still runs, for guest memory.
++void Rasterizer::ApplyComputeStencilClear(const Pipeline* pipeline) {
++    static const bool enabled = [] {
++        const char* value = std::getenv("GOW3_STENCIL_FILL");
++        return !value || value[0] != '0';
++    }();
++    if (!enabled || !pipeline->IsCompute()) {
++        return;
++    }
++    // One 16-byte constant (the value) read, one buffer written, nothing else: a fill.
++    const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
++    if (info.buffers.size() != 2 || !info.images.empty()) {
++        return;
++    }
++    const auto& source = info.buffers[0];
++    const auto& target = info.buffers[1];
++    if (source.IsSpecial() || target.IsSpecial() || source.is_written || !target.is_written) {
++        return;
++    }
++    const AmdGpu::Buffer value_buffer = source.GetSharp(info);
++    const AmdGpu::Buffer plane = target.GetSharp(info);
++    if (value_buffer.GetSize() != 16 || !value_buffer.base_address || !plane.base_address) {
++        return;
++    }
++    const auto image_id = texture_cache.FindStencilOwner(plane.base_address);
++    if (!image_id) {
++        return;
++    }
++    auto& image = texture_cache.GetImage(image_id);
++    const auto& cs = CsRegs();
++    const u64 threads = u64{cs.dim_x} * cs.dim_y * cs.dim_z * cs.num_thread_x.full *
++                        cs.num_thread_y.full * cs.num_thread_z.full;
++    if (plane.GetSize() < image.info.stencil_size ||
++        threads * sizeof(u32) < image.info.stencil_size) {
++        return;
++    }
++    const u32 value = *reinterpret_cast<const u32*>(value_buffer.base_address);
++    if (value != (value & 0xff) * 0x01010101u) {
++        return;
++    }
++    static std::atomic<u32> said{0};
++    if (said.fetch_add(1) == 0) {
++        std::printf("Stencil: compute fill of the plane at %#llx clears the %ux%u depth image "
++                    "to %u\n",
++                    static_cast<unsigned long long>(plane.base_address), image.info.size.width,
++                    image.info.size.height, value & 0xff);
++    }
++    runtime.ClearStencil(&image, value & 0xff);
++}
++
+ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
+     if (!pipeline->IsCompute()) {
+         return false;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index a3956d2..2e72e2b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -321,6 +321,8 @@ private:
+     bool IsComputeImageCopy(const Pipeline* pipeline);
+     bool IsComputeImageClear(const Pipeline* pipeline);
+ 
++    void ApplyComputeStencilClear(const Pipeline* pipeline);
++
+ private:
+     friend class VideoCore::BufferCache;
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+index 6c52466..6c2172c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+@@ -765,6 +765,29 @@ void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRang
+     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+ }
+ 
++void Runtime::ClearStencil(VideoCore::Image* dst, u32 value) {
++    if (!dst->GetImage() || !dst->info.props.has_stencil) {
++        return;
++    }
++    scheduler.EndRendering();
++    if (Transit(dst, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eClear,
++                vk::AccessFlagBits2::eTransferWrite, {})) {
++        FlushBarriers();
++    }
++    scheduler.Record([image = dst->GetImage(), value](vk::CommandBuffer cmdbuf) {
++        const vk::ImageSubresourceRange range{
++            .aspectMask = vk::ImageAspectFlagBits::eStencil,
++            .baseMipLevel = 0,
++            .levelCount = VK_REMAINING_MIP_LEVELS,
++            .baseArrayLayer = 0,
++            .layerCount = VK_REMAINING_ARRAY_LAYERS,
++        };
++        cmdbuf.clearDepthStencilImage(image, vk::ImageLayout::eTransferDstOptimal,
++                                      vk::ClearDepthStencilValue{.depth = 0.f, .stencil = value},
++                                      range);
++    });
++}
++
+ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool copy_backing) {
+     BeforeImageAccess();
+     auto& backing = image->backing;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h
+index bb8bc3e..af15587 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.h
+@@ -86,6 +86,9 @@ public:
+     void ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
+                       const VideoCore::SubresourceRange& src_range,
+                       const VideoCore::SubresourceRange& dst_range);
++    /// gow3: the stencil aspect alone, every level and layer.
++    void ClearStencil(VideoCore::Image* dst, u32 value);
++
+     void ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRange& range,
+                     const vk::ClearValue& clear_value);
+ 
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.h b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+index 2600def..64e9512 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.h
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+@@ -294,6 +294,19 @@ public:
+         return {};
+     }
+ 
++    /// gow3: the depth image whose stencil plane is at this guest address (none: {}). The plane
++    /// is tracked as an image of its own, linked to the depth image (FindDepthTarget).
++    ImageId FindStencilOwner(VAddr address) {
++        std::scoped_lock lock{mutex};
++        ImageId owner{};
++        ForEachImageInRegion(address, 1, [&](ImageId, Image& image) {
++            if (!owner && image.info.guest_address == address && image.depth_id) {
++                owner = GetAssociatedDepth(image);
++            }
++        });
++        return owner;
++    }
++
+     enum class MetaType {
+         CMask,
+         FMask,
+diff --git a/scripts/game_profiles.py b/scripts/game_profiles.py
+index 805913e..f5186cb 100644
+--- a/scripts/game_profiles.py
++++ b/scripts/game_profiles.py
+@@ -44,6 +44,11 @@ PROFILES = {
+                           'GOW3_GAME_MOTION': '1', 'GOW3_UPSCALE_BEFORE_PS': '4f6cc41b',
+                           'GOW3_OBJECT_MOTION': '0'},
+                   'reserve': 4097 * 0x360},
++    # Tony Hawk's Pro Skater 5 01.07 (Unreal Engine 3). The multi-threaded draw path (on with 8 or more
++    # hardware threads) draws Scaleform's menu text and shapes from reused vertex memory (wrong or
++    # missing words, flicker), so both parts of it are off.
++    'CUSA01412': {'name': "Tony Hawk's Pro Skater 5", 'modules': ('libc.prx', 'libSceFios2.prx'),
++                  'env': {'GOW3_RED_ZONE': '1', 'GOW3_DRAW_PIPE': '0', 'GOW3_PREP_WORKERS': '0'}},
+     'CUSA01623': {'name': 'God of War III', 'modules': ('libc.prx', 'libSceFios2.prx')},
+ }
+ DEFAULT = {'name': None, 'modules': ('libc.prx', 'libSceFios2.prx')}
+diff --git a/scripts/game_update.py b/scripts/game_update.py
+index e1e499f..eec0ede 100644
+--- a/scripts/game_update.py
++++ b/scripts/game_update.py
+@@ -24,8 +24,7 @@ def overlay(source, dest):
+                 inner = match.resolve(strict=True)
+                 remove(match)
+                 match.mkdir()
+-                for child in inner.iterdir():
+-                    make_link(match / child.name, child)
++                link_base(inner, item, match)
+             overlay(item, match)
+         else:
+             if match.exists() or is_link(match):
+@@ -33,6 +32,16 @@ def overlay(source, dest):
+             make_link(match, item)
+ 
+ 
++def link_base(base, update, dest):
++    """Links base's entries into dest, except the files the update replaces: a hard link to a
++    read-only file could not be removed again on Windows."""
++    replaced = {item.name.casefold() for item in update.iterdir() if item.is_file()}
++    for entry in base.iterdir():
++        if entry.is_file() and entry.name.casefold() in replaced:
++            continue
++        make_link(dest / entry.name, entry)
++
++
+ def remove(path):
+     """Removes a file, link or folder of a view without following links into the dumps."""
+     path = Path(path)
+@@ -65,8 +74,7 @@ def create_view(base, update, out, unlinked=None):
+     target = Path(tempfile.mkdtemp(prefix='game-update-', dir=out))
+     mods.UNLINKED = unlinked
+     try:
+-        for entry in base.iterdir():
+-            make_link(target / entry.name, entry)
++        link_base(base, update, target)
+         overlay(update, target)
+     except BaseException:
+         remove_view(target)
+diff --git a/scripts/mods.py b/scripts/mods.py
+index 3f5de1f..d7bd42b 100644
+--- a/scripts/mods.py
++++ b/scripts/mods.py
+@@ -437,7 +437,19 @@ def remove_link(path):
+     if hasattr(path, 'is_junction') and path.is_junction():
+         os.rmdir(path)
+     else:
+-        path.unlink()
++        try:
++            path.unlink()
++        except PermissionError:
++            # Windows refuses to remove a hard link to a read-only file, and the attribute is
++            # shared with the original: clear it, remove the link, set it again.
++            target = LINKED.get(str(path))
++            if os.name != 'nt' or not target:
++                raise
++            os.chmod(path, 0o666)
++            try:
++                path.unlink()
++            finally:
++                os.chmod(target, 0o444)
+     LINKED.pop(str(path), None)
+ 
+ 
+diff --git a/scripts/patches.py b/scripts/patches.py
+index 17e89e9..9bee373 100644
+--- a/scripts/patches.py
++++ b/scripts/patches.py
+@@ -193,7 +193,8 @@ PATCHES_DIR=Path(__file__).resolve().parent.parent/'patches'
+ GAMES=[({'CUSA01623','CUSA01715','CUSA01720'},PATCHES_DIR/'God_of_War_III_Remastered.xml','01.02',
+         'God of War III'),
+        ({'CUSA07671','CUSA05670'},PATCHES_DIR/'WipEout_Omega_Collection.xml','01.00',
+-        'WipEout Omega Collection')]
++        'WipEout Omega Collection'),
++       ({'CUSA01412'},PATCHES_DIR/'THPS5.xml','01.07',"Tony Hawk's Pro Skater 5")]
+ # The build the built-in Address values and third-party patch files are written for.
+ REFERENCE_SHA256='d85c8135d330c3b601bf5dc3f1dd86bd6119fb8a9fce372bed2c9785f9a79299'
+ DMEM_RETAIL_MB=5056  # runtime_memory.c POOL_SIZE default
+@@ -265,7 +266,8 @@ REPLACED_BY_EXCLUSIVE={'Bug Fix - Texture Corruption Fix'}
+ # which predates them (the startup black screen fix sets a value the game overwrites at once).
+ ALWAYS_ON={'Bug Fix - Startup Black Screen', 'Bug Fix - Startup Hang', 'Bug Fix - Effects above 60 FPS',
+            'Bug Fix - Zone crash above 60 FPS', 'Bug Fix - Zone points above 60 FPS',
+-           'Bug Fix - Model slots'}
++           'Bug Fix - Model slots', 'Bug Fix - Occlusion query wait',
++           'Bug Fix - Voice port check'}
+ 
+ 
+ def selected_patches(xml, app_version, extra, only=False):
+diff --git a/src/import_names.inc b/src/import_names.inc
+index 8517add..320dc8c 100644
+--- a/src/import_names.inc
++++ b/src/import_names.inc
+@@ -1395,3 +1395,158 @@
+ {"wuI7c7UNk0A#libSceUserServiceForNpToolkit","sceUserServiceRegisterEventCallback"},
+ {"spW--yoLQ9o#libSceUserServiceForNpToolkit","sceUserServiceUnregisterEventCallback"},
+ {"fJgP+wqifno#libSceDiscMap","Func_7C980FFB0AA27E7A"},
++/* Added by gen_import_names.py */
++{"5TvttyRuU84#libSceGameCustomDataDialog","sceGameCustomDataDialogOpen"},
++{"sJptZwvs1is#libSceGameCustomDataDialog","sceGameCustomDataDialogGetResult"},
++{"buYbeLOGWmA#libSceAppContent","sceAppContentTemporaryDataMount2"},
++{"3rHWaV-1KC4#libSceAppContent","sceAppContentAddcontUnmount"},
++{"VANhIWcqYak#libSceAppContent","sceAppContentAddcontMount"},
++{"a5N7lAG0y2Q#libSceAppContent","sceAppContentTemporaryDataFormat"},
++{"9XAxK2PMwk8#libSceErrorDialog","sceErrorDialogTerminate"},
++{"OOuvHKTu4Oc#libSceFios2","sceFiosDirectoryExistsSync"},
++{"nWuza0ZdfqA#libSceFios2","sceFiosDirectoryCreateSync"},
++{"xutLbQdqyb4#libSceFios2","sceFiosArchiveMountSync"},
++{"yy6C7k7FPZY#libSceFios2","sceFiosArchiveUnmountSync"},
++{"DK+GoXCNT04#libSceHttp","sceHttpsLoadCert"},
++{"7WcNoAI9Zcw#libSceHttp","sceHttpsFreeCaList"},
++{"IWalAn-guFs#libSceHttp","sceHttpUriParse"},
++{"Kiwv9r4IZCc#libSceHttp","sceHttpCreateConnection"},
++{"rGNm+FjIXKk#libSceHttp","sceHttpCreateRequest2"},
++{"zNGh-zoQTD0#libSceHttp","sceHttpRemoveRequestHeader"},
++{"0zU0G+wiVLA#libSceInvitationDialog","sceInvitationDialogOpen"},
++{"8XKR6wa64iQ#libSceInvitationDialog","sceInvitationDialogGetResult"},
++{"k1V1djYpk7k#libSceNet","sceNetShowIfconfig"},
++{"hLuXdjHnhiI#libSceNet","sceNetGetSockInfo"},
++{"AzqoBha7js4#libSceNet","sceNetResolverAbort"},
++{"gky0+oaNM4k#libSceNetCtl","sceNetCtlInit"},
++{"Z4wwCFiBELQ#libSceNetCtl","sceNetCtlTerm"},
++{"hyVLT2VlOYk#libSceNgs2","sceNgs2ParseWaveformData"},
++{"MwmHz8pAdAo#libSceNgs2","sceNgs2RackGetVoiceHandle"},
++{"uu94irFOGpA#libSceNgs2","sceNgs2VoiceControl"},
++{"rEh728kXk3w#libSceNgs2","sceNgs2VoiceGetStateFlags"},
++{"i0VnXM-C9fc#libSceNgs2","sceNgs2SystemRender"},
++{"mPYgU4oYpuY#libSceNgs2","sceNgs2SystemCreateWithAllocator"},
++{"U546k6orxQo#libSceNgs2","sceNgs2RackCreateWithAllocator"},
++{"lCqD7oycmIM#libSceNgs2","sceNgs2RackDestroy"},
++{"u-WrYDaJA3k#libSceNgs2","sceNgs2SystemDestroy"},
++{"uaB-LoJqHis#libSceNpAuth","sceNpAuthGetIdToken"},
++{"NU3ckGHMFXo#libSceNpCommerce","sceNpCommerceDialogClose"},
++{"frwz3eyuA6w#libSceNpFriendListDialog","sceNpFriendListDialogUpdateStatus"},
++{"ECEzk+K9L2k#libSceNpFriendListDialog","sceNpFriendListDialogTerminate"},
++{"Z4JJhXCnIvY#libSceNpFriendListDialog","sceNpFriendListDialogGetResult"},
++{"2L-W-ZYn2Qo#libSceNpFriendListDialog","sceNpFriendListDialogInitialize"},
++{"zUM-RG5Hmyc#libSceNpFriendListDialog","sceNpFriendListDialogOpen"},
++{"Vh1bhUG6mSs#libSceNpManager","sceNpInGameMessagePrepare"},
++{"ON7Sf5XEMmI#libSceNpManager","sceNpInGameMessageSendData"},
++{"F6E4ycq9Dbg#libSceNpManager","sceNpGetUserIdByOnlineId"},
++{"qeF-q5KDtAc#libSceNpMatching2","sceNpMatching2GetUserInfoList"},
++{"twVupeaYYrk#libSceNpMatching2","sceNpMatching2SignalingGetConnectionInfo"},
++{"nOZRy-slBoA#libSceNpParty","sceNpPartyCreate"},
++{"J8jAi-tfJHc#libSceNpParty","sceNpPartyLeave"},
++{"-MFiL7hEnPE#libSceNpParty","sceNpPartyShowInvitationList"},
++{"lhYCTQmBkds#libSceNpParty","sceNpPartyInitialize"},
++{"kA88gbv71ao#libSceNpParty","sceNpPartyRegisterHandler"},
++{"T2UOKf00ZN0#libSceNpParty","sceNpPartyGetMembers"},
++{"F1P+-wpxQow#libSceNpParty","sceNpPartyGetMemberInfo"},
++{"o7grRhiGHYI#libSceNpParty","sceNpPartyGetStateAsUser"},
++{"oLYkibiHqRA#libSceNpParty","sceNpPartyTerminate"},
++{"3e4k2mzLkmc#libSceNpParty","sceNpPartyCheckCallback"},
++{"U6VdUe-PNAY#libSceNpParty","sceNpPartySendBinaryMessage"},
++{"8kuIzUw6utQ#libSceNpScore","sceNpScoreGetFriendsRanking"},
++{"7SuMUlN7Q6I#libSceNpScore","sceNpScoreGetFriendsRankingAsync"},
++{"JjOFRVPdQWc#libSceNpScore","sceNpScoreGetGameDataAsync"},
++{"9mZEgoiEq6Y#libSceNpScore","sceNpScoreGetRankingByNpId"},
++{"Rd27dqUFZV8#libSceNpScore","sceNpScoreGetRankingByNpIdAsync"},
++{"rShmqXHwoQE#libSceNpScore","sceNpScoreGetRankingByRangeAsync"},
++{"m1DfNRstkSQ#libSceNpScore","sceNpScorePollAsync"},
++{"1gL5PwYzrrw#libSceNpScore","sceNpScoreRecordGameDataAsync"},
++{"ANJssPz3mY0#libSceNpScore","sceNpScoreRecordScoreAsync"},
++{"t7b6dmpQNiI#libSceNpTus","sceNpTusPollAsync"},
++{"uHtKS5V1T5k#libSceNpTus","sceNpTusGetDataAsync"},
++{"G68xdfQuiyU#libSceNpTus","sceNpTusSetDataAsync"},
++{"bcPB2rnhQqo#libSceNpTus","sceNpTusGetMultiSlotVariableAsync"},
++{"5J9GGMludxY#libSceNpTus","sceNpTusSetMultiSlotVariableAsync"},
++{"BIkMmUfNKWM#libSceNpTus","sceNpTusCreateNpTitleCtx"},
++{"DS2yu3Sjj1o#libSceNpTus","sceNpTssGetDataAsync"},
++{"sRVb2Cf0GHg#libSceNpTus","sceNpTssCreateNpTitleCtx"},
++{"cRVmNrJDbG8#libSceNpTus","sceNpTusAddAndGetVariable"},
++{"ukr6FBSrkJw#libSceNpTus","sceNpTusAddAndGetVariableVUser"},
++{"0DT5bP6YzBo#libSceNpTus","sceNpTusDeleteMultiSlotData"},
++{"XOzszO4ONWU#libSceNpTus","sceNpTusGetData"},
++{"GQHCksS7aLs#libSceNpTus","sceNpTusGetDataVUser"},
++{"F+eQlfcka98#libSceNpTus","sceNpTusGetMultiSlotVariable"},
++{"uFxVYJEkcmc#libSceNpTus","sceNpTusGetMultiSlotVariableVUser"},
++{"4NrufkNCkiE#libSceNpTus","sceNpTusSetData"},
++{"+RhzSuuXwxo#libSceNpTus","sceNpTusSetDataVUser"},
++{"c6aYoa47YgI#libSceNpTus","sceNpTusSetMultiSlotVariable"},
++{"iQr9UxPHUFs#libSceNpUtility","sceNpLookupCreateRequest"},
++{"1dMndqL-QgE#libSceNpUtility","sceNpWordFilterCensorComment"},
++{"IEB+vgVoQbw#libSceNpUtility","sceNpWordFilterCreateAsyncRequest"},
++{"r9BgI0PfJZg#libSceNpUtility","sceNpWordFilterCreateTitleCtx"},
++{"ur5SShyG0dk#libSceNpUtility","sceNpWordFilterPollAsync"},
++{"sIFx734+xys#libSceNpWebApi","sceNpWebApiCreateServicePushEventFilter"},
++{"PfQ+f6ws764#libSceNpWebApi","sceNpWebApiDeleteServicePushEventFilter"},
++{"kJQJE0uKm5w#libSceNpWebApi","sceNpWebApiRegisterServicePushEventCallback"},
++{"2edrkr0c-wg#libSceNpWebApi","sceNpWebApiUnregisterServicePushEventCallback"},
++{"Nn7zKwnA5q0#libScePlayGo","scePlayGoGetToDoList"},
++{"v6EZ-YWRdMs#libScePlayGo","scePlayGoGetEta"},
++{"-Q1-u1a7p0g#libScePlayGo","scePlayGoPrefetch"},
++{"8lfvnRMqwEM#libSceRtc","sceRtcGetCurrentClock"},
++{"99bMGglFW3I#libSceRtc","sceRtcParseRFC3339"},
++{"7whYpYfHP74#libSceSsl","sceSslGetIssuerName"},
++{"R1ePzopYPYM#libSceSsl","sceSslGetNameEntryCount"},
++{"7RBSTKGrmDA#libSceSsl","sceSslGetNameEntryInfo"},
++{"RwXD8grHZHM#libSceSsl","sceSslFreeSslCertName"},
++{"dQReuBX9sD8#libSceSsl","sceSslGetSubjectName"},
++{"MTxxrOCeSig#libSceVideoOut","sceVideoOutSetWindowModeMargins"},
++{"gwUynkEgNFY#libSceVoice","sceVoiceSetMuteFlag"},
++{"QBFoAIjJoXQ#libSceVoice","sceVoiceSetVolume"},
++{"JhVR7D4Ax6Y#libc","_WStoul"},
++{"DAbZ-Vfu6lQ#libc","wcstoull"},
++{"CyXs2l-1kNA#libc","_Iswctype"},
++{"DbEnA+MnVIw#libc","_Towctrans"},
++{"8SKVXgeK1wY#libc","vsnwprintf_s"},
++{"rWSuTWY2JN0#libc","vsnprintf_s"},
++{"-hn1tcVHq5Q#libc","sceLibcMspaceCreate"},
++{"W6SiVSiCDtI#libc","sceLibcMspaceDestroy"},
++{"OJjm-QOIHlI#libc","sceLibcMspaceMalloc"},
++{"Vla-Z+eXlxo#libc","sceLibcMspaceFree"},
++{"LYo3GhIlB38#libc","sceLibcMspaceCalloc"},
++{"gigoVHZvVPE#libc","sceLibcMspaceRealloc"},
++{"iF1iQHzxBJU#libc","sceLibcMspaceMemalign"},
++{"qWESlyXMI3E#libc","sceLibcMspacePosixMemalign"},
++{"p6lrRW8-MLY#libc","sceLibcMspaceReallocalign"},
++{"mfHdJTIvhuo#libc","sceLibcMspaceMallocStats"},
++{"k04jLXu3+Ic#libc","sceLibcMspaceMallocStatsFast"},
++{"fEoW6BJsPt4#libc","sceLibcMspaceMallocUsableSize"},
++{"8hygs6D9KBY#libc","mbsrtowcs"},
++{"cjZEuzHkgng#libc","_Atomic_load_4"},
++{"0AgCOypbQ90#libc","_Atomic_compare_exchange_weak_4"},
++{"apHKv46QaCw#libc","_ZTVSt12bad_weak_ptr"},
++{"jAO1IJKMhE4#libc","_ZNSt12bad_weak_ptrD1Ev"},
++{"-EgDt569OVo#libc","_Atomic_exchange_4"},
++{"s+LfDF7LKxM#libc","_Atomic_compare_exchange_strong_4"},
++{"DQbtGaBKlaw#libc","strnlen_s"},
++{"Lyx2DzUL7Lc#libc","fmaxf"},
++{"uVRcM2yFdP4#libc","fminf"},
++{"iU0z6SdUNbI#libc","fmin"},
++{"802pFCwC9w0#libc","__udivti3"},
++{"8zLSfEfW5AU#libSceCoredump","sceCoredumpRegisterCoredumpHandler"},
++{"Dbbkj6YHWdo#libSceCoredump","sceCoredumpWriteUserData"},
++{"3e+4Iv7IJ8U#libkernel","accept"},
++{"Ez8xjo9UF4E#libkernel","recv"},
++{"bY-PO6JhzhQ#libkernel","close"},
++{"pxnCmagrtao#libkernel","listen"},
++{"Xs9hdiD7sAA#libkernel","pthread_setschedparam"},
++{"cDW233RAwWo#libkernel","sem_destroy"},
++{"pDuPEf3m4fI#libkernel","sem_init"},
++{"IKP8typ0QUk#libkernel","sem_post"},
++{"w5IHyvahg-o#libkernel","sem_timedwait"},
++{"YCV5dGGBcCo#libkernel","sem_wait"},
++{"EI-5-jlq2dE#libkernel","scePthreadGetthreadid"},
++{"0Cq8ipKr9n0#libkernel","sceKernelUtimes"},
++{"DGMG3JshrZU#libkernel","sceKernelSetVirtualRangeName"},
++{"oIRFTjoILbg#libkernel","scePthreadSetschedparam"},
++{"7uhBFWRAS60#libkernel","sceKernelClearEventFlag"},
++{"qBDmpCyGssE#libkernel","scePthreadCancel"},
++{"P41kTWUS3EI#libkernel","scePthreadGetschedparam"},
+diff --git a/src/probe.c b/src/probe.c
+index 9ea5737..ee4a7aa 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -705,7 +705,7 @@ static void watchdog(int sig, siginfo_t *info, void *context) {
+  * stop and 3 times at most, for the bug report; the game goes on. */
+ enum { FREEZE_SECONDS=20 };
+ static void freeze_watch(void) {
+-    uint64_t last=0, draws_then=0;
++    uint64_t last=0, draws_then=0, submissions_then=0;
+     unsigned still=0;
+     for (int dumps=0; dumps<3;) {
+ #ifdef _WIN32
+@@ -717,11 +717,11 @@ static void freeze_watch(void) {
+         uint64_t frames, draws, dispatches, submissions;
+         gow3gpu_frame_threads(&game,&gpu,&frames);
+         gow3gpu_draw_counts(&draws,&dispatches,&submissions);
+-        if (!frames || frames!=last) { last=frames; still=0; draws_then=draws; continue; }
++        if (!frames || frames!=last) { last=frames; still=0; draws_then=draws; submissions_then=submissions; continue; }
+         if (++still!=FREEZE_SECONDS) continue;
+-        fprintf(stderr,"Freeze: no frame for %d s after %" PRIu64 " frames; %" PRIu64 " draws in that time "
++        fprintf(stderr,"Freeze: no frame for %d s after %" PRIu64 " frames; %" PRIu64 " draws and %" PRIu64 " submissions in that time "
+                 "(game thread %lu, GPU thread %lu); thread stacks for the bug report:\n",
+-                FREEZE_SECONDS,frames,draws-draws_then,game,gpu);
++                FREEZE_SECONDS,frames,draws-draws_then,submissions-submissions_then,game,gpu);
+         fflush(stderr);
+         dump_threads();
+         fflush(stderr);
+diff --git a/src/runtime_extra.c b/src/runtime_extra.c
+index 5d1571d..f1b6e64 100644
+--- a/src/runtime_extra.c
++++ b/src/runtime_extra.c
+@@ -529,7 +529,79 @@ static ABI __attribute__((noreturn)) void load_exec(const char *path, const void
+     _exit(0);
+ }
+ 
++/* ---- Tony Hawk's Pro Skater 5 (CUSA01412) ---- */
++/* POSIX unnamed semaphores. The guest sem_t holds a pointer to the host object. */
++#define PSEM_MAGIC UINT64_C(0x5048545335534d31)
++typedef struct { uint64_t magic; unsigned count; pthread_mutex_t lock; pthread_cond_t cond; } PosixSem;
++typedef struct { int64_t sec, nsec; } GuestTimespec;
++static int32_t psem_fail(int32_t code) { *runtime_errno()=code; return -1; }
++static PosixSem *psem(void **sem) {
++    PosixSem *s=sem ? *sem : NULL;
++    return s && s->magic==PSEM_MAGIC ? s : NULL;
++}
++static ABI int32_t psem_init(void **sem, int32_t shared, uint32_t value) {
++    (void)shared;
++    if (!sem || value>INT32_MAX) return psem_fail(E_INVAL);
++    PosixSem *s=calloc(1,sizeof(*s));
++    if (!s) return psem_fail(E_NOMEM);
++    s->magic=PSEM_MAGIC; s->count=value;
++    pthread_mutex_init(&s->lock,NULL); pthread_cond_init(&s->cond,NULL);
++    *sem=s; return 0;
++}
++static ABI int32_t psem_destroy(void **sem) {
++    PosixSem *s=psem(sem);
++    if (!s) return psem_fail(E_INVAL);
++    s->magic=0; *sem=NULL;
++    pthread_cond_destroy(&s->cond); pthread_mutex_destroy(&s->lock); free(s);
++    return 0;
++}
++static ABI int32_t psem_post(void **sem) {
++    PosixSem *s=psem(sem);
++    if (!s) return psem_fail(E_INVAL);
++    pthread_mutex_lock(&s->lock);
++    ++s->count; pthread_cond_signal(&s->cond);
++    pthread_mutex_unlock(&s->lock);
++    return 0;
++}
++static int32_t psem_take(void **sem, const GuestTimespec *until) { /* until: absolute, CLOCK_REALTIME */
++    PosixSem *s=psem(sem);
++    if (!s || (until && (until->nsec<0 || until->nsec>=1000000000))) return psem_fail(E_INVAL);
++    struct timespec end={0};
++    if (until) { end.tv_sec=(time_t)until->sec; end.tv_nsec=(long)until->nsec; }
++    int e=0;
++    pthread_mutex_lock(&s->lock);
++    while (!s->count && !e) e=until ? pthread_cond_timedwait(&s->cond,&s->lock,&end) : pthread_cond_wait(&s->cond,&s->lock);
++    const int taken=s->count!=0;
++    if (taken) --s->count;
++    pthread_mutex_unlock(&s->lock);
++    return taken ? 0 : psem_fail(e==ETIMEDOUT ? E_TIMEDOUT : E_INVAL);
++}
++static ABI int32_t psem_wait(void **sem) { return psem_take(sem,NULL); }
++static ABI int32_t psem_timedwait(void **sem, const GuestTimespec *until) { return psem_take(sem,until); }
++
++static ABI int32_t thread_cancel(void *thread) {
++    fprintf(stderr,"Runtime: scePthreadCancel(%p) ignored\n",thread);
++    return 0;
++}
++static ABI int32_t netctl_result(int32_t event, int32_t *code) {
++    (void)event;
++    if (!code) return (int32_t)0x80412107; /* NET_CTL INVALID_ADDR */
++    *code=0; return 0;
++}
++static ABI int32_t addcont_not_found(void) { return (int32_t)0x80D90005; } /* APP_CONTENT NOT_FOUND */
++
+ static const RuntimeExport exports[]={
++    {"sem_init",psem_init}, {"sem_destroy",psem_destroy}, {"sem_post",psem_post},
++    {"sem_wait",psem_wait}, {"sem_timedwait",psem_timedwait},
++    {"scePthreadGetschedparam",posix_getschedparam}, {"scePthreadSetschedparam",posix_setschedparam},
++    {"scePthreadCancel",thread_cancel}, {"sceKernelSetVirtualRangeName",ok_noop},
++    {"sceNetCtlInit",ok_noop}, {"sceNetCtlGetResult",netctl_result},
++    {"sceAppContentAddcontMount",addcont_not_found}, {"sceAppContentAddcontUnmount",addcont_not_found},
++    {"sceNpFriendListDialogInitialize",ok_noop}, {"sceNpFriendListDialogTerminate",ok_noop},
++    {"sceNpFriendListDialogOpen",dialog_unavailable}, {"sceNpFriendListDialogUpdateStatus",dialog_none},
++    {"sceNpFriendListDialogGetResult",dialog_unavailable},
++    {"sceInvitationDialogOpen",dialog_unavailable}, {"sceInvitationDialogGetResult",dialog_unavailable},
++    {"sceGameCustomDataDialogOpen",dialog_unavailable}, {"sceGameCustomDataDialogGetResult",dialog_unavailable},
+     {"sceKernelLoadStartModule",load_start_module}, {"sceKernelDlsym",not_found},
+     {"fcntl",posix_fcntl}, {"pthread_cancel",posix_cancel},
+     {"sceHttpGetLastErrno",http_last_errno}, {"sceHttpAbortRequest",ok_noop},
+diff --git a/src/runtime_rtc.c b/src/runtime_rtc.c
+index 3232896..5f72b7d 100644
+--- a/src/runtime_rtc.c
++++ b/src/runtime_rtc.c
+@@ -144,7 +144,46 @@ static ABI int32_t rtc_rfc2822_local(char *out, const uint64_t *utc_tick) {
+     return 0;
+ }
+ 
++/* RFC 3339 ("2015-09-29T12:34:56.78Z") and RFC 2822 ("Tue, 29 Sep 2015 12:34:56 +0100") to a UTC tick. */
++#define ERR_BAD_PARSE ((int32_t)0x80B50007)
++static int32_t rtc_finish(uint64_t *tick, const int v[6], uint32_t us, const char *zone) {
++    int hours=0, minutes=0; char sign=0;
++    while (*zone==' ') ++zone;
++    if ((*zone=='+' || *zone=='-') && (sscanf(zone,"%c%2d:%2d",&sign,&hours,&minutes)==3 ||
++                                       sscanf(zone,"%c%2d%2d",&sign,&hours,&minutes)==3)) {}
++    else if (*zone=='+' || *zone=='-') return ERR_BAD_PARSE;
++    for (int i=0;i<6;++i) if (v[i]<0 || v[i]>9999) return ERR_BAD_PARSE;
++    DateTime t={(uint16_t)v[0],(uint16_t)v[1],(uint16_t)v[2],(uint16_t)v[3],(uint16_t)v[4],(uint16_t)v[5],us};
++    int32_t bad=validate(&t);
++    if (bad) return bad;
++    int64_t offset=((int64_t)hours*60+minutes)*60000000;
++    *tick=(uint64_t)((int64_t)to_tick(&t)-(sign=='-' ? -offset : offset));
++    return 0;
++}
++static ABI int32_t rtc_parse_rfc3339(uint64_t *tick, const char *text) {
++    if (!tick || !text) return ERR_INVALID_POINTER;
++    int v[6], used=0;
++    if (sscanf(text,"%4d-%2d-%2d%*1[Tt ]%2d:%2d:%2d%n",&v[0],&v[1],&v[2],&v[3],&v[4],&v[5],&used)!=6) return ERR_BAD_PARSE;
++    const char *p=text+used;
++    uint32_t us=0, unit=100000;
++    if (*p=='.') for (++p;*p>='0' && *p<='9';++p) { us+=(uint32_t)(*p-'0')*unit; unit/=10; }
++    return rtc_finish(tick,v,us,p);
++}
++static ABI int32_t rtc_parse_datetime(uint64_t *tick, const char *text) {
++    if (!tick || !text) return ERR_INVALID_POINTER;
++    if (!rtc_parse_rfc3339(tick,text)) return 0;
++    const char *comma=strchr(text,',');
++    int v[6], used=0; char month[4]="";
++    if (sscanf(comma ? comma+1 : text," %2d %3s %4d %2d:%2d:%2d%n",&v[2],month,&v[0],&v[3],&v[4],&v[5],&used)!=6) return ERR_BAD_PARSE;
++    static const char names[]="JanFebMarAprMayJunJulAugSepOctNovDec";
++    const char *found=strlen(month)==3 ? strstr(names,month) : NULL;
++    if (!found || (found-names)%3) return ERR_BAD_PARSE;
++    v[1]=(int)(found-names)/3+1;
++    return rtc_finish(tick,v,0,(comma ? comma+1 : text)+used);
++}
++
+ static const RuntimeExport exports[]={
++    {"sceRtcParseRFC3339",rtc_parse_rfc3339}, {"sceRtcParseDateTime",rtc_parse_datetime},
+     {"sceRtcGetCurrentClockLocalTime",rtc_current_local}, {"sceRtcGetCurrentClock",rtc_current_clock},
+     {"sceRtcGetCurrentTick",rtc_current_tick}, {"sceRtcGetCurrentNetworkTick",rtc_current_tick},
+     {"sceRtcConvertUtcToLocalTime",rtc_utc_to_local}, {"sceRtcConvertLocalTimeToUtc",rtc_local_to_utc},
+diff --git a/src/runtime_services.c b/src/runtime_services.c
+index a934212..d3a9030 100644
+--- a/src/runtime_services.c
++++ b/src/runtime_services.c
+@@ -228,7 +228,7 @@ static ABI int32_t voice_write(uint32_t port,const void *data,uint32_t *size) {
+ static ABI int32_t voice_info(uint32_t port,uint32_t *info) {
+     (void)port;
+     if (!info) return (int32_t)0x8029000b;
+-    memset(info,0,40); /* type, state=unconnected, no bytes available */
++    memset(info,0,28); /* type, state=unconnected, no bytes available; callers reserve 32 bytes */
+     return 0;
+ }
+ 
+@@ -597,6 +597,64 @@ static ABI int32_t audio_in_open(void) { return AUDIO_IN_NOT_OPENED; }
+ 
+ 
+ static const RuntimeExport exports[]={
++    /* Tony Hawk's Pro Skater 5 (CUSA01412): the older names of the calls below, same offline answers. */
++    {"sceNpTusCreateNpTitleCtx",np_request_ctx}, {"sceNpTssCreateNpTitleCtx",np_request_ctx},
++    {"sceNpTusPollAsync",np_poll}, {"sceNpTssGetDataAsync",np_signed_out},
++    {"sceNpTusGetDataAsync",np_signed_out},
++    {"sceNpTusSetDataAsync",np_signed_out},
++    {"sceNpTusGetMultiSlotVariableAsync",np_signed_out},
++    {"sceNpTusSetMultiSlotVariableAsync",np_signed_out},
++    {"sceNpTusAddAndGetVariable",np_signed_out},
++    {"sceNpTusAddAndGetVariableVUser",np_signed_out},
++    {"sceNpTusDeleteMultiSlotData",np_signed_out},
++    {"sceNpTusGetData",np_signed_out},
++    {"sceNpTusGetDataVUser",np_signed_out},
++    {"sceNpTusGetMultiSlotVariable",np_signed_out},
++    {"sceNpTusGetMultiSlotVariableVUser",np_signed_out},
++    {"sceNpTusSetData",np_signed_out},
++    {"sceNpTusSetDataVUser",np_signed_out},
++    {"sceNpTusSetMultiSlotVariable",np_signed_out},
++    {"sceNpScoreGetFriendsRanking",np_signed_out},
++    {"sceNpScoreGetFriendsRankingAsync",np_signed_out},
++    {"sceNpScoreGetGameDataAsync",np_signed_out},
++    {"sceNpScoreGetRankingByNpId",np_signed_out},
++    {"sceNpScoreGetRankingByNpIdAsync",np_signed_out},
++    {"sceNpScoreGetRankingByRangeAsync",np_signed_out},
++    {"sceNpScoreRecordGameDataAsync",np_signed_out},
++    {"sceNpScoreRecordScoreAsync",np_signed_out},
++    {"sceNpWordFilterCensorComment",np_signed_out},
++    {"sceNpAuthGetIdToken",np_signed_out},
++    {"sceNpInGameMessagePrepare",np_signed_out},
++    {"sceNpInGameMessageSendData",np_signed_out},
++    {"sceNpGetUserIdByOnlineId",np_signed_out},
++    {"sceNpWebApiCreateServicePushEventFilter",np_signed_out},
++    {"sceNpWebApiRegisterServicePushEventCallback",np_signed_out},
++    {"sceNpMatching2GetUserInfoList",np_signed_out},
++    {"sceNpPartyCreate",np_signed_out},
++    {"sceNpPartyLeave",np_signed_out},
++    {"sceNpPartyShowInvitationList",np_signed_out},
++    {"sceNpPartyGetMembers",np_signed_out},
++    {"sceNpPartyGetMemberInfo",np_signed_out},
++    {"sceNpPartyGetStateAsUser",np_signed_out},
++    {"sceNpPartySendBinaryMessage",np_signed_out},
++    {"sceNpPartyInitialize",ok_void},
++    {"sceNpPartyRegisterHandler",ok_void},
++    {"sceNpPartyTerminate",ok_void},
++    {"sceNpPartyCheckCallback",ok_void},
++    {"sceNpWebApiDeleteServicePushEventFilter",ok_void},
++    {"sceNpWebApiUnregisterServicePushEventCallback",ok_void},
++    {"sceVoiceSetMuteFlag",ok_void},
++    {"sceVoiceSetVolume",ok_void},
++    {"sceNetShowIfconfig",ok_void},
++    {"sceNetResolverAbort",ok_void},
++    {"sceHttpsLoadCert",ok_void},
++    {"sceHttpsFreeCaList",ok_void},
++    {"sceHttpRemoveRequestHeader",ok_void},
++    {"sceNpCommerceDialogClose",ok_void},
++    {"sceNpScorePollAsync",np_poll}, {"sceNpWordFilterPollAsync",np_poll},
++    {"sceNpLookupCreateRequest",np_request}, {"sceNpWordFilterCreateTitleCtx",np_request},
++    {"sceNpWordFilterCreateAsyncRequest",np_request_ctx},
++    {"sceHttpCreateConnection",http_object}, {"sceHttpCreateRequest2",http_object},
+     {"sceUserServiceInitialize",user_initialize}, {"sceUserServiceTerminate",user_terminate},
+     {"sceUserServiceGetInitialUser",user_initial}, {"sceUserServiceGetLoginUserIdList",user_list},
+     {"sceUserServiceGetUserName",user_name}, {"sceUserServiceGetEvent",user_event},

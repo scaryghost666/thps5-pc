@@ -1,0 +1,7 @@
+out/
+bin/
+obj/
+user/
+__pycache__/
+gow3.ini
+*.log
