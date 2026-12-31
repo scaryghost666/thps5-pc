@@ -35,6 +35,10 @@ namespace Thps5Launcher.Core
             return match != null && long.TryParse(match.Groups[1].Value, out var v) ? unchecked((int)v) : (int?)null;
         }
 
+        /// <summary>True when one of the port's own fixes did not fit this copy of the game (scripts/patches.py).</summary>
+        public static bool FixMissing(string text) =>
+            Regex.IsMatch(text, @"^Patches: (.* skipped \(|none\b)", RegexOptions.Multiline);
+
         /// <summary>What the start is doing now, from the lines run.py and the game print.</summary>
         public static string Phase(string text)
         {

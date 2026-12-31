@@ -198,6 +198,11 @@ namespace Thps5Launcher
         {
             if (_launchHandled) return;
             _launchHandled = true;
+            if (Runner.FixMissing)
+            {
+                ReportError("The game may not work properly", "Some of the fixes it needs do not match your copy, so you may get a black screen or a freeze. Check that the update folder is CUSA01412 version 1.07 and has not been changed.");
+                return;
+            }
             if (Prefs.AfterLaunch == "close") Close();
             else if (Prefs.AfterLaunch == "minimize") { WindowState = WindowState.Minimized; _wasMinimizedByLaunch = true; }
         }

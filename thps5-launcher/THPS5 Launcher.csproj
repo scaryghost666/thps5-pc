@@ -10,13 +10,12 @@
     <AssemblyName>THPS5 Launcher</AssemblyName>
     <ApplicationIcon>launcher.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>1.0.0</Version>
+    <Version>1.0.1</Version>
     <AssemblyTitle>THPS5 PC Edition Launcher</AssemblyTitle>
     <Product>THPS5 PC Edition</Product>
     <Company>THPS5 PC port (community project)</Company>
     <DebugType>none</DebugType>
-    <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
-    <DefaultItemExcludes>$(DefaultItemExcludes);tests\**</DefaultItemExcludes>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />

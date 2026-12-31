@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -40,8 +41,9 @@ typedef struct stat HostStat;
 #endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define MAX_FILES 1024
-/* Five defaults, 32 asset overrides (--mount), pause menu and sixteen save slots. */
-#define MAX_MOUNTS 64
+/* Five defaults, 256 asset overrides (--mount), pause menu and sixteen save slots. */
+#define MAX_MOUNTS 288
+#define MAX_GUEST_MOUNT 256
 
 typedef struct { int64_t sec, nsec; } GuestTimespec;
 typedef struct {
@@ -58,7 +60,7 @@ _Static_assert(sizeof(GuestStat)==120,"FreeBSD stat layout");
 
 typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Listing;
 typedef struct { int used, host, patched; Listing *dir; size_t position; char path[512]; } File;
-typedef struct { char guest[64]; char host[512]; } Mount;
+typedef struct { char guest[MAX_GUEST_MOUNT]; char host[512]; } Mount;
 static File files[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
 static size_t mount_count, opens, reads, writes, missing;
@@ -71,8 +73,8 @@ int runtime_file_mount(const char *guest,const char *host) {
         snprintf(mounts[i].host,sizeof(mounts[i].host),"%s",host);
         pthread_mutex_unlock(&lock); return 0;
     }
-    if (mount_count==MAX_MOUNTS || strlen(guest)>=64 || strlen(host)>=512) { pthread_mutex_unlock(&lock); return -1; }
-    snprintf(mounts[mount_count].guest,64,"%s",guest);
+    if (mount_count==MAX_MOUNTS || strlen(guest)>=MAX_GUEST_MOUNT || strlen(host)>=512) { pthread_mutex_unlock(&lock); return -1; }
+    snprintf(mounts[mount_count].guest,sizeof(mounts[mount_count].guest),"%s",guest);
     snprintf(mounts[mount_count].host,512,"%s",host);
     ++mount_count;
     pthread_mutex_unlock(&lock);
@@ -165,7 +167,8 @@ static int translate(const char *guest,char *out,size_t size) {
     size_t best=0; const Mount *m=NULL;
     for (size_t i=0;i<mount_count;++i) {
         size_t n=strlen(mounts[i].guest);
-        if (!strncmp(buffer,mounts[i].guest,n) && (buffer[n]=='/' || !buffer[n]) && n>best) { best=n; m=&mounts[i]; }
+        /* As on Windows drives: the case of a name does not matter. */
+        if (!strncasecmp(buffer,mounts[i].guest,n) && (buffer[n]=='/' || !buffer[n]) && n>best) { best=n; m=&mounts[i]; }
     }
     int result=0;
     if (!m) result=ENOENT;
@@ -226,6 +229,37 @@ static Listing *list_directory(const char *path) {
     closedir(d);
     return l;
 }
+/* Files mounted one by one (--mount) are not in the host folder. A game that finds its packages by
+ * listing the folder (Unreal Engine 3) needs them there, or it waits for ever for a missing one. */
+static void list_mounts(Listing *l,const char *guest) {
+    char folder[1024];
+    snprintf(folder,sizeof(folder),"%s%s",guest[0]=='/' ? "" : "/app0/",guest);
+    size_t n=strlen(folder);
+    while (n && folder[n-1]=='/') folder[--n]=0;
+    pthread_mutex_lock(&lock);
+    for (size_t i=0;i<mount_count;++i) {
+        const char *name=mounts[i].guest+n+1;
+        if (strncasecmp(mounts[i].guest,folder,n) || mounts[i].guest[n]!='/' || !*name || strchr(name,'/')) continue;
+        size_t bytes=0; int known=0;
+        for (size_t k=0;k<l->count;++k) {
+            const char *have=l->names+l->offsets[k];
+            if (!strcasecmp(have,name)) known=1;
+            const size_t end=l->offsets[k]+strlen(have)+1;
+            if (end>bytes) bytes=end;
+        }
+        HostStat entry;
+        if (known || host_stat(mounts[i].host,&entry)) continue;
+        const size_t length=strlen(name)+1;
+        l->names=realloc(l->names,bytes+length);
+        l->offsets=realloc(l->offsets,(l->count+1)*sizeof(size_t));
+        l->types=realloc(l->types,l->count+1);
+        if (!l->offsets || !l->types || !l->names) { fputs("Out of memory listing directory\n",stderr); exit(1); }
+        memcpy(l->names+bytes,name,length);
+        l->offsets[l->count]=bytes;
+        l->types[l->count++]=S_ISDIR(entry.st_mode) ? 4 : 8;
+    }
+    pthread_mutex_unlock(&lock);
+}
 static void convert_stat(const HostStat *s,GuestStat *g) {
     memset(g,0,sizeof(*g));
     g->dev=(uint32_t)s->st_dev; g->ino=(uint32_t)s->st_ino;
@@ -276,6 +310,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     if (!host_stat(path,&s) && S_ISDIR(s.st_mode)) {
         if (flags&3) return -EISDIR;
         if (!(dir=list_directory(path))) return -EACCES;
+        list_mounts(dir,guest);
     } else if (flags&0x20000) {
         e=errno==ENOENT ? ENOENT : ENOTDIR;
         if (e==ENOENT) { ++missing; printf("Runtime: open(%s) -> not found\n",guest); }
@@ -298,7 +333,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     }
     struct stat s;
     Listing *dir=NULL;
-    if (!fstat(host,&s) && S_ISDIR(s.st_mode)) dir=list_directory(path);
+    if (!fstat(host,&s) && S_ISDIR(s.st_mode) && (dir=list_directory(path))) list_mounts(dir,guest);
 #endif
     pthread_mutex_lock(&lock);
     int fd=-1;

@@ -28,6 +28,8 @@ namespace Thps5Launcher.Core
 
         public GameState State { get; private set; }
         public string Phase { get; private set; } = "";
+        /// <summary>This start could not apply every fix the game needs.</summary>
+        public bool FixMissing { get; private set; }
         public DateTime Started => _started;
         public event EventHandler Changed;
         public event EventHandler<GameEnded> Ended;
@@ -61,7 +63,7 @@ namespace Thps5Launcher.Core
         public async Task StartAsync(Installation it, string gpu)
         {
             if (State != GameState.Idle) return;
-            _stopping = false; _gone = null; _started = DateTime.Now;
+            _stopping = false; _gone = null; _started = DateTime.Now; FixMissing = false;
             Set(GameState.Preparing, "Preparing");
             try
             {
@@ -145,6 +147,7 @@ namespace Thps5Launcher.Core
                     _gone = null;
                     if (State == GameState.Preparing)
                     {
+                        FixMissing |= LogReader.FixMissing(tail);
                         if (running.up) Set(GameState.Playing, "");
                         else Set(GameState.Preparing, LogReader.Phase(tail));
                     }
