@@ -8,7 +8,7 @@ Play your own copy of *Tony Hawk's Pro Skater 5* (PS4) natively on Windows, with
 
 ## Download
 
-### [Download THPS5-PC-v1.0.0.zip](https://github.com/scaryghost666/thps5-pc/releases/download/v1.0.0/THPS5-PC-v1.0.0.zip) (73 MB)
+### [Download THPS5-PC-v1.0.1.zip](https://github.com/scaryghost666/thps5-pc/raw/downloads/THPS5-PC-v1.0.1.zip) (73 MB)
 
 Don't use GitHub's green **Code** button to play: that is only the source code.
 
